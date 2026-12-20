@@ -1,23 +1,145 @@
 # AGENTS.md: Sleepy Chunks
 
-Instructions and open work for this repository. Read it before touching `control.lua`.
+Instructions and open work for this repository. Read Design direction before writing any
+new code, and before touching `control.lua`.
 
 ## What this mod is
 
-Sleepy Chunks is a WIP Factorio 2.x mod that is supposed to let a factory chunk stop
-updating when its input and output rates are stable. The full design brief is in
-`NOTES.md`. In short:
+Sleepy Chunks is a WIP Factorio 2.x mod that turns a purpose-built belt megabase into a
+rate model, and materialises the real factory only where the player is looking. The
+original design brief was removed from the tree on 2026-12-20; its text and the mspf
+measurements are preserved in git history at commit `46a7e1e`. The architecture has since
+moved from freezing entities to a model plus viewport renderer. In short:
 
-- A chunk with stable throughput goes into light sleep. It is inactive, but keeps an
-  invisible loader plus chest on its input and output belts so the mod can sample item
-  counts roughly every 60 seconds.
-- A chunk that only talks to one already sleeping chunk can deep sleep.
-- When the sampled rate drops, the chunk wakes and its neighbours re-evaluate.
+- Most chunks are parked: their entities do not exist, and the mod holds a rate and a
+  snapshot. This is deep sleep, and it costs almost nothing in UPS.
+- Boundary chunks are tracked: still no entities, but their item flow is validated
+  against a buffer. This is light sleep.
+- The viewport plus a margin is materialised: the real entities exist only there.
+- A change at any boundary invalidates the model downstream, and backpressure invalidates
+  it upstream, so the factory still behaves like a factory rather than a movie.
 
-`control.lua` is a first prototype. It currently implements none of the above end to
-end: no sleeping state, no sampling interval, no neighbour chain. What it does have is
-a hidden surface, per-belt "memory cells" (a decider combinator plus render objects) and
-two console commands, `/light_sleep <cx> <cy>` and `/awake <cx> <cy>`.
+`control.lua` is a first prototype from before this architecture. It implements none of
+the above end to end. What it does have is a hidden surface, per-belt "memory cells" (a
+decider combinator plus render objects) and two console commands,
+`/light_sleep <cx> <cy>` and `/awake <cx> <cy>`.
+
+## Design direction
+
+This is the current architecture, decided 2026-12-20. It supersedes the original mechanism
+discussion (the intent to freeze entities in place). Read it as the target, and treat the
+prototype code as evidence about the engine rather than as a starting point.
+
+### Origin and numbers
+
+The project started from the idea that a chunk with stable throughput could stop
+updating, with light sleep keeping loader and chest I/O at the boundary and deep sleep
+free. The measurements that motivated it were made in the editor on 2026-10-22:
+
+- 16k factory chunks ran at 46 mspf.
+- Destroying the 128k infinity chests did not lower the mspf.
+- Marking all entities inactive brought it to 1.2 mspf.
+- Destroying all entities brought it to 0.6 mspf.
+
+Those numbers came from the editor, not from script, and the editor can set `active`
+while a mod cannot. They are the reason parking, rather than freezing, is the mechanism:
+parking reproduces the 0.6 mspf case with a mod-accessible API.
+
+### Supported bases
+
+The mod only has to work on vanilla bases that are built for it: a belt megabase with
+perfect ratios and infinite ore, no trains, no logistic bots, no biters, no spoilage, and
+no Space Age planets. Trains and other transports are a later phase. Do not spend effort
+making arbitrary factories sleep. Fail loudly and refuse to park a chunk that does not
+qualify.
+
+### Three states
+
+Model chunks in one of three states, and never conflate them:
+
+1. Parked. No entities on the map. Upstream and downstream rates are known and
+   consistent. Costs nothing per tick. This is deep sleep.
+2. Tracked. No entities on the map, but the chunk owns one or more metered boundaries
+   with a real buffer. The mod compares the buffer against the model each interval. This
+   is light sleep, and it is the only place the model can be proven wrong.
+3. Materialised. Entities exist, because the viewport is on the chunk. This is the real
+   simulation, and it is the only thing that costs UPS.
+
+The ripple moves chunks between parked and tracked. Only the viewport moves a chunk
+between tracked or parked and materialised. That separation is why a full-model ripple
+can run to completion without touching a single entity.
+
+### The buffer is the control signal
+
+Do not trigger on throughput. Trigger on buffer occupancy. A boundary chest is the running
+integral of the model's error: if the model overproduces the chest fills, and if it
+underproduces the chest drains. Occupancy is cheap to read (`get_item_count`, `get_contents`,
+`is_full`) and it is exactly the quantity that matters. A deviation the buffer can absorb
+is not an error, and occupancy knows that while a 60 second rate average does not.
+
+Threshold: wake when `|observed - expected|` exceeds `max(absolute_floor, 1 percent of
+expected)`, with the floor scaled by line capacity, and debounce over two intervals so
+churn does not cause a wake storm.
+
+### The ripple
+
+Invalidation runs as a worklist with a convergence check, not a topological sweep, because
+the model contains cycles (oil cracking, anything with feedback). Propagate both
+directions: a supply drop runs downstream, a sink stall runs upstream. Persist the worklist
+in `storage` so a save or load mid-ripple cannot leave the model half-invalidated.
+
+Cap materialisation, never waking. Moving a chunk between parked and tracked is pure Lua
+arithmetic and costs microseconds; even a million chunks is a few milliseconds spread over
+ticks. Capping the ripple would cap correctness and let the model silently diverge, which
+is the cheat this mod exists to avoid. The frame budget belongs to respawn, not to
+invalidation.
+
+### Materialisation and culling
+
+- Respawning is viewport driven. Poll `player.position` and `player.physical_position`
+  (remote view), and materialise a ring ahead of the camera rather than exactly at its
+  edge. Spread entity creation across ticks with an explicit budget.
+- Sleeping chunks still cost memory and save size, one parked copy each. UPS scales with
+  the viewport, RAM and load time still scale with the whole factory. Measure the memory
+  wall early; at the target scale it may arrive before the UPS wall.
+- Faking the labs is in scope: `LuaForce::research_progress` is writable, so research can
+  advance from the modelled science rate.
+
+### What keeps it a factory and not a cheat
+
+The claim to defend, and to put in the README, is this: the model wakes when its inputs
+change, and every boundary is validated against real ticked items. It is not "the physical
+factory produces the model's numbers everywhere". The physical factory exists where the
+player looks, and the buffers tie the two together. State the guarantee precisely; do not
+claim real items everywhere.
+
+Under a perfect-ratio infinite-ore base the ripple almost never fires, because nothing
+external disturbs the model. That is fine. Build the ripple after the model and the record
+attempt, not before. Its real value is that every ripple is a live test that the assumed
+rates still match real ticks after a load, a settings change, or a player edit.
+
+### Build order
+
+The order is deliberate, because each step decides whether the next is possible. Do not
+start the model before the probes come back.
+
+1. Probe parking: clone fidelity, inert-while-parked, respawn cost. See P1 item 11.
+2. Make the prototype load, then delete the combinator layer and the leaked state. The
+   prototype is evidence, not a foundation.
+3. Build the model and the boundary meter on one hand-built chain.
+4. Build the viewport materialiser.
+5. Only then attempt the record base, and only then add the ripple.
+
+Parked copies still cost memory and save size. UPS scales with the viewport, but RAM and
+load time scale with the whole factory, so measure the memory wall early. At the target
+scale it may arrive before the UPS wall.
+
+Known consequences that need a policy before release, not before prototyping:
+
+- A parked chunk leaves the power grid, and it has no entities to click, deconstruct or
+  blueprint. Editing is TODO item 20.
+- The vanilla production graph will not reflect a parked factory, because the per-minute
+  flow series has no setter.
 
 ## Current status (verified 2026-12-20 against Factorio 2.1.23)
 
@@ -36,8 +158,6 @@ behind them are under Verified engine facts so that nobody has to rediscover the
 - `control.lua`: all runtime logic. Every open bug is here.
 - `data.lua`: one placeholder recipe, `sleepy-iron-loop`, 4 iron plates in, 4 out, 1 s.
 - `info.json`: name, version, description, `factorio_version`, dependencies.
-- `NOTES.md`: the design brief and the original mspf measurements. Treat it as the
-  specification, not as documentation of current behaviour.
 - `README.md`: stub, one heading. Needs a real description once the design settles.
 - `LICENSE`: MIT, Sander Bos 2025.
 
@@ -208,6 +328,25 @@ These cost several failed runs each. Copy them instead of rediscovering them.
 - Virtual signal names are capitalised (`signal-A`, not `signal-a`).
 - Render objects survive save/load and are listed by `rendering.get_all_objects()`.
 
+### Scripting surface for parking
+
+These were read from `doc-html/runtime-api.json` on 2.1.23, not probed. Treat the first
+three as facts about the API and the rest as questions to confirm in game.
+
+- `LuaSurface::create_entities_from_blueprint_string` only works in simulations.
+  Blueprint stamping is not available for respawn in a normal save.
+- `clone_entities` and `clone_area` exist and clone in dependency order (rails before
+  signals). `clone_area` can also clear the destination entities.
+- `LuaForce::research_progress` is read/write, so faked research is possible.
+- `LuaFlowStatistics` has `set_input_count`, `set_output_count` and `set_storage_count`,
+  but the per-minute flow series that the production graph draws has no setter. The
+  production tab will not reflect a parked factory.
+- `LuaPlayer` exposes `position`, `physical_position` (remote view) and `zoom`, which is
+  what a viewport materialiser needs.
+- `LuaEntity` exposes writable `crafting_progress`, writable fluid methods
+  (`set_fluid`, `insert_fluid`, `clear_fluids`), belt `insert_at`, and inserter
+  `held_stack`, so a hand-written serializer is feasible if cloning loses state.
+
 ### Data stage
 
 - `category` and `additional_categories` on a recipe were merged into a `categories`
@@ -269,75 +408,71 @@ Ordered so that each item unblocks the next. The first two are the difference be
 
 ### P0: stop making things worse every tick
 
+Items 9 and 10 describe work that item 13 deletes along with the rest of the combinator
+layer. They are recorded so the defects are not lost, but if item 13 lands first, do not
+fix these. The rule that survives is the one that matters: never draw or destroy render
+objects on a per-tick schedule.
+
 9. `script.on_nth_tick(1, update_memory_cell_display)` (line 294) destroys and recreates
    two render objects per signal per cell per tick. A mod about saving UPS cannot spend
-   its time allocating render objects 60 times per second. Redraw only when the sampled
-   value changes, and run the sample on `on_nth_tick(30)` or `(60)` behind a
-   `DEBUG_MODE`/setting gate. `DEBUG_MODE` currently gates only `log()`.
+   its time allocating render objects 60 times per second.
 10. The display is also not showing throughput. It shows the contents of one belt tile
-    (typically a constant number on a full belt), prefixed `+`/`-` by flow. The design
-    wants a rate per sampling interval from the loader plus chest sampler. Either label
-    it honestly as "items on tile" or replace it with the real sampler. Set
-    `read_contents_mode = entire_belt_hold` if a stable per-tile value is wanted.
+    (typically a constant number on a full belt), prefixed `+`/`-` by flow, so it reports
+    occupancy rather than rate.
 
-### P1: the mechanism decision
+### P1: decide the materialisation mechanism by probing
 
-11. Decide how a sleeping chunk actually stops updating, before writing more code. Belts
-    cannot be frozen with `disabled_by_script`, and the engine freeze is not mod
-    accessible. The realistic options are (a) remove or teleport-out entities and rebuild
-    them on wake, (b) drive belt `circuit_enable_disable` with a false condition, which
-    stops movement but keeps the entity updating, or (c) restrict sleeping to chunks whose
-    throughput is carried by inserters, furnaces and assemblers, which
-    `disabled_by_script` does stop. Measure mspf for each before choosing. The
-    `NOTES.md` numbers (16k chunks 46 mspf, all entities inactive 1.2 mspf, all destroyed
-    0.6 mspf) came from the editor, not from script, so they do not prove that (b) or (c)
-    reaches 1.2.
-12. Implement the sampler the design describes: invisible loader plus chest on each
-    boundary belt, read and clear the chest every N seconds, compare against the stored
-    rate, wake on significant change, propagate to neighbours.
+11. The mechanism is decided in principle: parked chunks (no entities) plus viewport
+    respawn, not frozen entities. Belts cannot be frozen with `disabled_by_script`, and
+    the engine freeze is not mod accessible, so freezing is not an option. What is still
+    open is how exact and how fast parking can be. Probe these in this order before
+    building the model on them: (a) does `clone_area` / `clone_entities` preserve
+    inventories, belt contents, fluidbox contents, crafting progress and circuit wires;
+    (b) does a clone parked in an ungenerated chunk tick at all, and does it survive a
+    save and load; (c) how many entities can be created or cloned per tick before the
+    frame hitches. Each answer decides whether parking is exact or needs a hand-written
+    serializer.
+12. Implement the boundary meter every tracked chunk needs: a real buffer inventory plus
+    the invisible loader that fills it, sampled each interval. Compare buffer occupancy
+    against the model, not a rate average, and wake on the threshold in Design direction.
+    Replaces the current per-belt memory cell entirely.
 
-### P1: hidden combinator apparatus
+### P1: delete the legacy combinator apparatus
 
-13. Every memory cell creates its combinator at `hidden_pos = {x=0, y=0}` (line 92),
-    which snaps to `{0.5,0}`. All of them stack in one tile. Give each cell a distinct
-    position on the hidden surface (grid by index) so the result is debuggable, or drop
-    the combinator completely.
-14. The pole and energy interface at `{0,0}` (lines 44 and 45) sit on the same tile as
-    every cell combinator, which is the only reason the cells ever work: combinators
-    consume power and are dead without a pole in range. Keep them, but move them
-    deliberately, and give each cell a position inside a known supply area. If cells are
-    spread out, each cluster needs its own pole and source.
-15. The cell combinator does not latch and is not a memory cell. Its normalised
-    parameters are condition `signal-everything = 0` with
-    `copy_count_from_input = true`, so the self-loop re-adds its own output every tick.
-    With a constant source of 5 the output grew by 5 per tick (5, 10, ... 40) and then
-    froze at 35 when the source was destroyed, which is an accumulator that can never be
-    reset. A real latch needs the condition on the combinator's own output signal and
-    `copy_count_from_input = false`; that version held a value for 60 ticks with the
-    source gone. Whatever the cell is for, decide it explicitly: a rate sampler that is
-    read and cleared on a schedule, or a sticky latch that is explicitly reset.
-16. `update_memory_cell_display` never reads the combinator; it calls
-    `belt.get_signals` directly. `storage.transceivers` is written and never read. Either
-    the combinator is the source of truth and the display reads it, or the whole
-    combinator layer goes. Do not keep both. Measured: with a belt item on the tile, the
-    cell output equalled the tile contents exactly, so today the whole hidden surface adds
-    nothing to what the display already reads.
-17. `/awake` destroys combinators but leaves `memory_cells`, `storage.transceivers`,
-    `belt_ui` render objects and the belt's `read_contents` flag behind. A destroyed belt
-    leaves its combinator and render objects orphaned. Make teardown total, and add an
-    `on_entity_died`/`on_script_trigger_effect` cleanup path for belts that disappear
-    while a cell exists.
+13. The hidden surface, the per-belt decider combinators, the pole and energy interface,
+    `memory_cells`, `transceivers`, `belt_ui` and the render objects all exist to sample
+    one belt tile. The new design replaces them with a buffer inventory and a number in
+    `storage`, so none of it is needed. Delete the layer rather than fixing it. The facts
+    that it taught are recorded under Verified engine facts, including that the cell is
+    an accumulator rather than a latch and that every combinator must stay inside the
+    pole's supply area. Keep only the boundary classification helper, which the model
+    still needs to find the metered edges.
+
+### P1: the model
+
+14. Build the chunk graph and the rate model, independent of entities. Nodes are chunks
+    with per-item input and output rates, edges are metered boundaries. Detect cycles and
+    refuse to park a component that has one until it is modelled explicitly. Keep the
+    model in `storage` as plain numbers keyed by chunk position.
+15. Implement the invalidation ripple as a persisted worklist with a fixed point, both
+    directions, and no cap on how many chunks it walks. Cap materialisation instead.
+16. Implement the viewport materialiser: compute the materialised set from
+    `player.position` and `player.physical_position` plus a margin, diff it against the
+    current set each tick, and clone or create on entry and destroy or park on exit
+    within a per-tick budget.
 
 ### P2: polish
 
-18. `README.md` is a stub. Once the mechanism is settled, describe what the mod does and
-    how to use the commands.
-19. The player-facing surface is two console commands that require chunk coordinates.
+17. `README.md` is a stub. Write the guarantee stated in Design direction, what the mod
+    requires of a base, and how to use the commands.
+18. The player-facing surface is two console commands that require chunk coordinates.
     Consider a selection-tool or a hotkey so a player can click a chunk, and a settings
-    page for the sampling interval and the "max chunks recalibrating at once" limit from
-    `NOTES.md`.
-20. `log()` calls `game.print` per event. Route debug output to a rate-limited channel or
+    page for the sampling interval and the maximum number of chunks materialised at once.
+19. `log()` calls `game.print` per event. Route debug output to a rate-limited channel or
     a `settings.global` toggle before this is used on a real factory.
+20. Decide the editing policy for parked chunks: waking on any edit, a materialise-for-
+    editing tool, or modelling deconstruction directly. Without one, players cannot
+    modify a factory they cannot see.
 
 ## Testing: agent-written in-game Lua tests
 
@@ -373,53 +508,61 @@ end
   progress, circuit propagation).
 - Call the mod's logic through a stable API, not through console commands, because
   commands cannot be invoked headlessly. Add `remote.add_interface("sleepychunks", {...})`
-  to the mod exposing at least `light_sleep(surface_index, cx, cy)`,
-  `awake(surface_index, cx, cy)` and `dump_state()`, and have the commands call the same
-  functions. That interface is also the contract the tests assert on, so it is worth
-  designing deliberately.
+  to the mod exposing at least `get_chunk_state(surface_index, cx, cy)`,
+  `park(surface_index, cx, cy)`, `track(surface_index, cx, cy)`,
+  `materialise(surface_index, cx, cy)`, `materialised_set(surface_index)`,
+  `invalidate(surface_index, cx, cy, reason)` and `dump_state()`, and have the commands
+  call the same functions. That interface is also the contract the tests assert on, so it
+  is worth designing deliberately. Keep it free of side effects that depend on the player
+  being present, so a headless run can drive it.
 
 ### Required case list
 
-Cover at least these, one `check` per assertion, named after the behaviour:
+Cover at least these, one `check` per assertion, named after the behaviour. Cases 1 to 6
+hold for any implementation. Cases 7 to 15 are the architecture and are the ones that
+decide whether the mod is honest.
 
 1. Loads on the current Factorio version: the mod's `info.json` version, the data stage,
    and `game.active_mods` containing `SleepyChunks`.
 2. No storage shadowing: after a reload, a marker written in `on_init` via the mod's own
    state helper is still present, and the mod's state table is the engine `storage`.
-3. Persistence of every collection: `memory_cells`, per-chunk cells, `belt_ui` IDs and
-   `transceivers` survive `--create` then `--benchmark` (which is a load).
-4. Orphan cleanup: render objects from a previous run are adopted or destroyed, count
-   does not grow across two loads.
+3. Persistence of the model: chunk states, boundary rates, the parked snapshot index and
+   the invalidation worklist survive `--create` then `--benchmark` (which is a load).
+4. Orphan cleanup: parked entities and state entries from a previous run are adopted or
+   destroyed, and the count does not grow across two loads.
 5. `classify_chunk_edge_belt` table test: interior tile, each of the four edges in both
    directions, `x.5` tile-centre coordinates, negative coordinates, all four corners with
    both neighbours present, all four corners with only the tangential neighbour, and a
    belt whose neighbour faces away. Cover splitter and underground belt on the boundary
    once the supported set is decided.
-6. Freeze semantics: furnace crafting progress and inserter activity freeze under
-   `disabled_by_script`, and belt item positions keep advancing (this is the documented
-   limitation, so assert it explicitly so a future engine change is noticed).
-7. One wire per cell: two belts with cells get distinct combinators, distinct unit
-   numbers and do not see each other's signals.
-8. Display cost bound: over 120 ticks with a cell present, the number of render objects
-   stays constant after the first sample, and never scales with ticks.
-9. Signal sampling: with `entire_belt_hold` and an item on the sensor tile, the reading is
-   stable across ticks; with `pulse`, it appears only on the entry tick. Assert both, so
-   the mode choice is pinned.
-10. Teardown: after `/awake` (through the remote interface), the combinator, its render
-    objects, its `transceivers` entry, the `memory_cells` entry and the belt's
-    `read_contents` are all gone; a destroyed belt leaves nothing behind.
-11. Combinator power: a cell combinator with no pole in range has status
-    `no_power` (60), `active` false and nil output; a pole plus a charged energy interface
-    on the same tile makes it status 1 and it produces output. Then place cells one per
-    tile out to dx 0..4 and assert the boundary matches the 4x4 supply area (powered at 0,
-    1, 2; unpowered at 3 and 4). This pins down the constraint on spreading cells out.
-12. Cell arithmetic: assert what the cell actually does. With the mod's parameters it
-    accumulates rather than latches (constant 5 gives 5, 10, 15, ... and freezes when the
-    source goes), and a real latch needs the condition on its own output signal with
-    `copy_count_from_input = false`. Whichever the mod chooses, the test should pin the
-    chosen numeric behaviour, not just "a signal appeared".
-13. Rate detection (after the sampler exists): stable input keeps the chunk asleep, a
-    halved input wakes it, and the wake propagates to the next chunk in the chain.
+6. Freeze semantics, as a pinned engine fact: furnace crafting progress and inserter
+   activity freeze under `disabled_by_script`, and belt item positions keep advancing.
+   This is the documented limitation that forces parking, so assert it explicitly so a
+   future engine change is noticed.
+7. Snapshot fidelity: build a chunk with belt items, a furnace mid-craft, a tank holding
+   fluid and a wired combinator. Clone it, destroy the original, clone it back, and diff
+   every field. Any field the clone loses must be named in a `FAIL` or restored by the
+   serializer; do not let it pass silently.
+8. Parked clone is inert and durable: a clone placed in an ungenerated chunk does not
+   advance its `crafting_progress` across 120 ticks, and still exists after a reload.
+9. Materialisation budget: a chunk entering the viewport is fully materialised within the
+   configured entity budget, the same final state is produced whether the budget drains
+   in one tick or several, and a chunk leaving the viewport is parked with its snapshot
+   intact.
+10. Occupancy control: a tracked boundary whose buffer stays inside its band keeps the
+    chunk parked; filling or draining the buffer far past the band invalidates the chunk
+    and its downstream neighbour; two intervals of small noise do not.
+11. Ripple: a supply drop invalidates the chain downstream, a blocked sink invalidates the
+    chain upstream, a modelled cycle converges instead of looping, and the worklist
+    resumes correctly after a reload.
+12. Model conservation: over many samples, items entering a boundary queue equal items
+    leaving it times the conversion ratio, with none created or destroyed by the mod.
+13. Faked science: with the model reporting a rate, `research_progress` advances at that
+    rate and a technology completes with no physical labs present.
+14. Refusal: a chunk containing a train stop, a logistic chest or an unmodelled fluid is
+    refused with a clear message rather than parked, and the refusal is reversible.
+15. Editing a parked chunk: whatever policy is chosen in TODO item 20, assert it, because
+    the player must be able to modify a factory they cannot see.
 
 ### Rules
 
@@ -431,9 +574,12 @@ Cover at least these, one `check` per assertion, named after the behaviour:
 - Place fixtures at fixed coordinates on `game.surfaces[1]`, far from origin, and clean up
   between phases if a phase needs an empty area.
 - A test that fails because the feature is unimplemented should say so in its name, for
-  example `SKIP sampler not implemented`. Do not silently pass on `nil`.
+  example `SKIP ripple not implemented`. Do not silently pass on `nil`.
 - Keep a run under a minute. Split slow scenarios into separate small runs with labels
   rather than one long benchmark.
+- A test that asserts an engine fact (such as freeze semantics) is a canary. If it starts
+  failing after a Factorio update, re-probe the fact and update the documents instead of
+  deleting the test.
 
 ## Style
 
